@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The Chocolate Cottage</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("game");
+      const ctx = canvas.getContext("2d");
+
+      // Constants matching ChocolateHouseVR.java
+      const R = 32;
+      const FOG_R = 190, FOG_G = 120, FOG_B = 150;
+      const FOG_CSS = `rgb(${FOG_R},${FOG_G},${FOG_B})`;
+      const Y = 6;
+      const TOTAL_CRUMBS = 40;
+
+      // Key codes
+      const VK_LEFT = 37, VK_UP = 38, VK_RIGHT = 39, VK_DOWN = 40;
+      const VK_SHIFT = 16, VK_ESCAPE = 27, VK_SPACE = 32;
+      const VK_A = 65, VK_D = 68, VK_S = 83, VK_W = 87;
+
+      // Deterministic PRNG (Mulberry32)
+      function makeRandom(seed) {
+        let a = seed | 0;
+        return function nextDouble() {
+          a = (a + 0x6D2B79F5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      class Box {
+        constructor(a, b, c0, d, e, f, col, t, m) {
+          this.x0 = a; this.y0 = b; this.z0 = c0;
+          this.x1 = d; this.y1 = e; this.z1 = f;
+          this.c = col; this.type = t; this.msg = m;
+          this.open = false; this.alive = true; this.lit = true;
+        }
+        solid() {
+          return this.alive && !this.open && this.type !== "flat" && this.type !== "crumb";
+        }
+        contains(x, y, z) {
+          return x > this.x0 && x < this.x1 && y > this.y0 && y < this.y1 && z > this.z0 && z < this.z1;
+        }
+      }
+
+      let px = 0.5, py = 0, pz = -24, vy = 0, yaw = 0, pitch = 0, ey = 0;
+      let w = 1280, h = 720, F = 720 / 1.5;
+      const keys = new Array(512).fill(false);
+      let captured = false, dragLookMode = false, dragging = false, dragMoved = false;
+      let lastMouseX = 0, lastMouseY = 0;
+      let onGround = false;
+
+      const boxes = [];
+      let faces = [];
+      let msg = "Follow the breadcrumbs...";
+      let msgT = performance.now();
+      let nibbled = 0, crumbs = 0;
+      const t0 = performance.now();
+      let last = t0;
+
+      const stars = Array.from({ length: 240 }, () => [0, 0, 0]);
+      const fly = Array.from({ length: 90 }, () => [0, 0, 0, 0]);
+      const lan = Array.from({ length: 30 }, () => [0, 0, 0]);
+
+      let hitBox = null, hitT = 0;
+      let wx = -1.5, wz = 3, wr = Math.PI, wt = 0, wp = 3, sayIdx = 0;
+      let witchAlive = true, witchSay = false;
+      const witchBox = new Box(0, 0, 0, 0, 0, 0, 0, "witch", null);
+
+      // ---------- world generation ----------
+      function hAt(x, z) {
+        const n = Math.sin(x * 0.07) * 3 + Math.cos(z * 0.06) * 3 + Math.sin((x + z) * 0.13) * 1.5 + Math.sin(x * 0.21) * Math.cos(z * 0.19) * 1.2;
+        const d = Math.hypot(x, z);
+        let t = Math.min(1, Math.max(0, (d - 14) / 16));
+        t = t * t * (3 - 2 * t);
+        return Math.round(Y + n * 1.4 * t * (1 + Math.min(d, 400) / 60.0));
+      }
+
+      function rgb(r, g, b) {
+        return (Math.min(255, r | 0) << 16) | (Math.min(255, g | 0) << 8) | Math.min(255, b | 0);
+      }
+
+      function add(a, b, c, d, e, f, col, t, m) {
+        const bx = new Box(a, b, c, d, e, f, col, t, m);
+        boxes.push(bx);
+        return bx;
+      }
+
+      function build() {
+        for (let y = 0; y < 5; y++) for (let x = -5; x <= 4; x++) for (let z = -5; z <= 4; z++) {
+          if (!(x === -5 || x === 4 || z === -5 || z === 4)) continue;
+          if (z === -5 && x === 0 && y < 3) continue; // doorway
+          const win = y === 2 && (((z === -5 || z === 4) && (x === -3 || x === 2)) || ((x === -5 || x === 4) && (z === -1 || z === 1)));
+          if (win) {
+            add(x + 0.12, Y + y + 0.12, z + 0.12, x + 0.88, Y + y + 0.88, z + 0.88, rgb(255, 196, 120), "lamp", "A window glowing amber. Something sweet is baking inside.");
+            continue;
+          }
+          const v = ((x * 31 + z * 17 + y * 7) & 7) * 3;
+          add(x, Y + y, z, x + 1, Y + y + 1, z + 1, rgb(84 + v, 48 + ((v / 2) | 0), 38 + ((v / 2) | 0)), "choc", null);
+        }
+        add(0, Y, -5, 1, Y + 3, -4, rgb(60, 36, 34), "door", "The door opens without a sound. The air smells of cocoa and burnt sugar.");
+        for (let i = 0; i <= 5; i++)
+          add(-6 + i, Y + 5 + i, -6 + i, 6 - i, Y + 6 + i, 6 - i, i % 2 === 0 ? rgb(233, 218, 206) : rgb(190, 98, 130), "frost", null);
+        add(2, Y + 8, 1, 3.2, Y + 12, 2.2, rgb(70, 40, 50), "candy", null);
+        add(-4, Y, 2, -2, Y + 2, 4, rgb(44, 38, 44), "oven", "The witch's oven. Still warm. Gretel knew exactly how to use it.");
+        add(-3.6, Y + 0.4, 1.88, -2.4, Y + 1.2, 2, rgb(255, 120, 40), "lamp", "The oven fire flickers.");
+        for (const p of [[-7.4, -7.4], [6.8, -7.4], [-7.4, 6.8], [6.8, 6.8]])
+          for (let y = 0; y < 6; y++)
+            add(p[0], Y + y, p[1], p[0] + 0.6, Y + y + 1, p[1] + 0.6, y % 2 === 0 ? rgb(236, 226, 224) : rgb(170, 50, 70), "candy", "A candy cane pillar, glazed with sugar.");
+        const jewel = [rgb(140, 40, 80), rgb(90, 60, 140), rgb(40, 120, 130), rgb(200, 150, 60), rgb(170, 70, 110)];
+        for (let i = 0; i < 28; i++) {
+          const a = i * Math.PI * 2 / 28, x = Math.cos(a) * 11, z = Math.sin(a) * 11;
+          if (z < -8 && Math.abs(x) < 3) continue;
+          const s = 0.6 + (i % 3) * 0.15;
+          add(x, Y, z, x + s, Y + s, z + s, jewel[i % 5], "candy", "A gumdrop, jewel-bright and slightly sticky.");
+        }
+        for (const sx of [-2.2, 3.2]) {
+          add(sx, Y, -9, sx + 0.2, Y + 2.2, -8.8, rgb(40, 30, 40), "deco", "An iron lamp post.");
+          add(sx - 0.15, Y + 2.2, -9.15, sx + 0.35, Y + 2.7, -8.65, rgb(255, 200, 120), "lamp", null);
+        }
+        for (let i = 0; i < 9; i++)
+          add(-1, Y, -6 - i, 2, Y + 0.06, -5 - i, i % 2 === 0 ? rgb(214, 186, 150) : rgb(196, 166, 132), "flat", "A path of wafer tiles.");
+        for (let i = 0; i < TOTAL_CRUMBS; i++) {
+          const z = -16 - i * 1.5, x = Math.sin(i * 0.4) * 3.5;
+          const g = hAt(Math.floor(x), Math.floor(z));
+          add(x, g, z, x + 0.18, g + 0.12, z + 0.18, rgb(236, 220, 190), "crumb", null);
+        }
+      }
+
+      // ---------- 3D math ----------
+      function trd(dx, dy, dz) {
+        const cy = Math.cos(yaw), sy = Math.sin(yaw);
+        const x1 = dx * cy - dz * sy, z1 = dx * sy + dz * cy;
+        const cp = Math.cos(pitch), sp = Math.sin(pitch);
+        return [x1, dy * cp - z1 * sp, dy * sp + z1 * cp];
+      }
+
+      function tr(x, y, z) {
+        return trd(x - px, y - ey, z - pz);
+      }
+
+      function face(p, c, sh) {
+        const q = [null, null, null, null];
+        let mx = 0, my = 0, mz = 0;
+        for (let i = 0; i < 4; i++) {
+          q[i] = tr(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]);
+          mx += p[i * 3]; my += p[i * 3 + 1]; mz += p[i * 3 + 2];
+        }
+        const d = Math.pow(mx / 4 - px, 2) + Math.pow(my / 4 - ey, 2) + Math.pow(mz / 4 - pz, 2);
+        const cx = new Array(8), cy = new Array(8), cz = new Array(8);
+        let n = 0;
+        for (let i = 0; i < 4; i++) {
+          const a = q[i], b = q[(i + 1) % 4];
+          const ia = a[2] > 0.1, ib = b[2] > 0.1;
+          if (ia) { cx[n] = a[0]; cy[n] = a[1]; cz[n++] = a[2]; }
+          if (ia !== ib) {
+            const t = (0.1 - a[2]) / (b[2] - a[2]);
+            cx[n] = a[0] + (b[0] - a[0]) * t;
+            cy[n] = a[1] + (b[1] - a[1]) * t;
+            cz[n++] = 0.1;
+          }
+        }
+        if (n < 3) return;
+        const xs = new Array(n), ys = new Array(n);
+        for (let i = 0; i < n; i++) {
+          xs[i] = (w / 2 + cx[i] / cz[i] * F) | 0;
+          ys[i] = (h / 2 - cy[i] / cz[i] * F) | 0;
+        }
+        let t = Math.min(1, Math.max(0, (Math.sqrt(d) - 14) / (R - 10)));
+        t *= t;
+        const rr = (((c >> 16) & 255) * sh * (1 - t) + FOG_R * t) | 0;
+        const gg = (((c >> 8) & 255) * sh * (1 - t) + FOG_G * t) | 0;
+        const bb = ((c & 255) * sh * (1 - t) + FOG_B * t) | 0;
+        faces.push({ xs, ys, n, col: `rgb(${rr},${gg},${bb})`, d });
+      }
+
+      function box(x0, y0, z0, x1, y1, z1, c) {
+        if (ey > y1) face([x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1], c, 1);
+        if (ey < y0) face([x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1], c, 0.45);
+        if (px < x0) face([x0, y0, z0, x0, y1, z0, x0, y1, z1, x0, y0, z1], c, 0.75);
+        if (px > x1) face([x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1], c, 0.75);
+        if (pz < z0) face([x0, y0, z0, x0, y1, z0, x1, y1, z0, x1, y0, z0], c, 0.6);
+        if (pz > z1) face([x0, y0, z1, x0, y1, z1, x1, y1, z1, x1, y0, z1], c, 0.6);
+      }
+
+      // ---------- the witch ----------
+      const WP = [[-0.5, -3], [1.2, -1], [0, 1.5], [-1.5, 3], [0.2, -0.2]];
+      const WL = [
+        "Come closer, my dear. Nibble all you like.",
+        "Such plump little fingers... let me have a feel.",
+        "The oven is warm. Climb in and tell me if it's hot enough.",
+        "Sugar and cocoa, and a little patience. That is all it takes.",
+        "Do you hear the oven humming? It is hungry too.",
+        "Nobody leaves my house hungry. Nobody leaves at all, in fact."
+      ];
+      const WPARTS = [
+        [0, 0, 0, 0.95, 0.95, 0.75, 74, 48, 104], [0, 0.95, 0.1, 0.78, 0.8, 0.6, 92, 58, 126], [0, 1.1, -0.22, 0.7, 0.7, 0.25, 84, 52, 116],
+        [0, 1.55, 0.12, 0.9, 0.22, 0.7, 170, 70, 120], [0, 1.7, 0.28, 0.44, 0.44, 0.42, 176, 194, 150], [0, 1.78, 0.55, 0.1, 0.1, 0.2, 156, 174, 134],
+        [0, 1.7, 0.62, 0.1, 0.12, 0.08, 146, 164, 124], [-0.1, 1.9, 0.5, 0.07, 0.05, 0.04, 255, 80, 70], [0.1, 1.9, 0.5, 0.07, 0.05, 0.04, 255, 80, 70],
+        [-0.26, 1.75, 0.2, 0.08, 0.45, 0.35, 222, 216, 230], [0.26, 1.75, 0.2, 0.08, 0.45, 0.35, 222, 216, 230], [0, 1.75, 0, 0.5, 0.5, 0.1, 222, 216, 230],
+        [0, 2.15, 0.25, 0.95, 0.07, 0.95, 48, 32, 72], [0, 2.22, 0.25, 0.58, 0.4, 0.58, 52, 36, 80], [0, 2.62, 0.2, 0.38, 0.4, 0.38, 52, 36, 80],
+        [0, 3.02, 0.12, 0.2, 0.35, 0.2, 52, 36, 80], [0, 2.22, 0.25, 0.6, 0.1, 0.6, 190, 90, 150], [-0.5, 1.0, 0.3, 0.16, 0.65, 0.18, 92, 58, 126],
+        [0.5, 1.2, 0.45, 0.16, 0.2, 0.5, 92, 58, 126], [0.52, 0, 0.8, 0.07, 1.6, 0.07, 130, 90, 56], [0.52, 1.55, 0.76, 0.07, 0.07, 0.2, 130, 90, 56]
+      ];
+
+      function witch(dt) {
+        if (!witchAlive) { witchBox.x0 = 1e9; witchBox.x1 = 1e9 + 1; return; }
+        wt += dt;
+        let tx, tz, move = true;
+        if (Math.hypot(px - wx, pz - wz) < 5 && Math.abs(px) < 6 && Math.abs(pz) < 6) {
+          tx = px; tz = pz; move = false;
+        } else {
+          tx = WP[wp][0]; tz = WP[wp][1];
+        }
+        const dx = tx - wx, dz = tz - wz, dd = Math.hypot(dx, dz);
+        const want = Math.atan2(dx, dz);
+        const raw = ((want - wr + Math.PI * 3) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
+        const diff = raw - Math.PI;
+        wr += diff * Math.min(1, dt * 3);
+        if (move) {
+          if (dd < 0.15) wp = (wp + 1) % WP.length;
+          else if (Math.abs(diff) < 1) { wx += dx / dd * 0.9 * dt; wz += dz / dd * 0.9 * dt; }
+        }
+        witchBox.x0 = wx - 0.5; witchBox.x1 = wx + 0.5;
+        witchBox.z0 = wz - 0.5; witchBox.z1 = wz + 0.5;
+        witchBox.y0 = Y; witchBox.y1 = Y + 3.3;
+      }
+
+      function rbox(cx, cy, cz, r, ox, oy, oz, sx, sy, sz, col) {
+        const hx = sx / 2, hz = sz / 2, c = Math.cos(r), s = Math.sin(r);
+        const k = new Array(8);
+        for (let i = 0; i < 8; i++) {
+          const x = ox + ((i & 1) === 0 ? -hx : hx);
+          const y = oy + ((i & 2) === 0 ? 0 : sy);
+          const z = oz + ((i & 4) === 0 ? -hz : hz);
+          k[i] = [cx + x * c + z * s, cy + y, cz - x * s + z * c];
+        }
+        const fi = [[0, 2, 6, 4], [1, 3, 7, 5], [0, 1, 5, 4], [2, 3, 7, 6], [0, 1, 3, 2], [4, 5, 7, 6]];
+        const nm = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+        for (let q = 0; q < 6; q++) {
+          const p = new Array(12);
+          let mx = 0, my = 0, mz = 0;
+          for (let v = 0; v < 4; v++) {
+            const a = k[fi[q][v]];
+            p[v * 3] = a[0]; p[v * 3 + 1] = a[1]; p[v * 3 + 2] = a[2];
+            mx += a[0] / 4; my += a[1] / 4; mz += a[2] / 4;
+          }
+          const nx = nm[q][0] * c + nm[q][2] * s, ny = nm[q][1], nz = -nm[q][0] * s + nm[q][2] * c;
+          if (nx * (px - mx) + ny * (ey - my) + nz * (pz - mz) <= 0) continue;
+          face(p, col, ny > 0 ? 1 : ny < 0 ? 0.45 : 0.62 + 0.14 * Math.abs(nx));
+        }
+      }
+
+      function drawWitch() {
+        if (!witchAlive || Math.hypot(wx - px, wz - pz) > R) return;
+        const bob = Math.sin(wt * 2.2) * 0.025;
+        for (const q of WPARTS) {
+          rbox(wx, Y + 0.04 + bob, wz, wr, q[0], q[1], q[2], q[3], q[4], q[5], rgb(q[6], q[7], q[8]));
+        }
+      }
+
+      // ---------- furniture, candy garden, dreamy details ----------
+      function fDeco(x0, y0, z0, x1, y1, z1, c, m) {
+        add(x0, Y + y0, z0, x1, Y + y1, z1, c, "deco", m);
+      }
+
+      function chair(x, z, s) {
+        const c = rgb(96, 58, 52), m = "A chocolate chair, cushioned with marzipan.";
+        for (const dx of [0, 0.6]) for (const dz of [0, 0.5]) fDeco(x + dx, 0, z + dz, x + dx + 0.1, 0.5, z + dz + 0.1, c, m);
+        fDeco(x, 0.5, z, x + 0.7, 0.62, z + 0.6, c, m);
+        if (s < 0) fDeco(x, 0.62, z - 0.1, x + 0.7, 1.4, z, c, m);
+        else fDeco(x, 0.62, z + 0.6, x + 0.7, 1.4, z + 0.7, c, m);
+      }
+
+      function decorate() {
+        const cocoa = rgb(84, 50, 44), dark = rgb(46, 34, 40), cream = rgb(240, 226, 210), plum = rgb(112, 60, 112), rose = rgb(214, 120, 150);
+        const jw = [rgb(140, 40, 80), rgb(90, 60, 140), rgb(40, 120, 130), rgb(200, 150, 60), rgb(170, 70, 110)];
+        // floor and rug
+        for (let x = -4; x < 4; x++) for (let z = -4; z < 4; z++)
+          add(x, Y, z, x + 1, Y + 0.04, z + 1, ((x + z) & 1) === 0 ? rgb(96, 58, 52) : rgb(214, 176, 168), "flat", "Tiles of cocoa and white chocolate.");
+        add(-3.2, Y + 0.04, -2.6, -0.4, Y + 0.07, 0.6, rgb(110, 56, 104), "flat", "A plum velvet rug.");
+        // table, chairs, treats
+        fDeco(-2.8, 0.95, -2, -0.8, 1.1, 0, cocoa, "A table carved from a single slab of chocolate.");
+        for (const x of [-2.8, -0.9]) for (const z of [-2, -0.1]) fDeco(x, 0, z, x + 0.1, 0.95, z + 0.1, cocoa, "A table carved from a single slab of chocolate.");
+        chair(-2.5, -2.9, -1); chair(-2.5, 0.2, 1);
+        add(-2.4, Y + 1.1, -1.6, -1.8, Y + 1.35, -1.0, rose, "candy", "A cake iced in rose sugar. It looks untouched.");
+        add(-2.25, Y + 1.35, -1.45, -1.95, Y + 1.5, -1.15, rgb(250, 235, 220), "candy", null);
+        add(-1.45, Y + 1.1, -1.2, -1.3, Y + 1.45, -1.05, rgb(255, 205, 130), "lamp", "A single candle burns on the table.");
+        // bed and cage
+        fDeco(2.4, 0, -2.0, 4, 0.4, 0.2, cocoa, "A bed carved from chocolate, heaped with plum velvet.");
+        fDeco(2.45, 0.4, -1.95, 3.95, 0.7, 0.15, cream, "White chocolate mattress, softer than it looks.");
+        fDeco(2.45, 0.7, -1.0, 3.95, 0.78, 0.15, plum, "A plum velvet blanket.");
+        fDeco(2.7, 0.7, -1.9, 3.7, 0.85, -1.25, rose, "A pillow of rose marzipan.");
+        fDeco(2.4, 0.4, -2.1, 4, 1.4, -2.0, cocoa, "A carved headboard.");
+        const cm = "A small cage, built to fatten up a hungry boy.";
+        fDeco(2.2, 0, -3.8, 3.9, 0.1, -2.4, dark, cm); fDeco(2.2, 1.5, -3.8, 3.9, 1.6, -2.4, dark, cm);
+        for (let i = 0; i < 9; i++) {
+          const x = 2.2 + i * 0.2125;
+          fDeco(x, 0.1, -2.46, x + 0.06, 1.5, -2.4, dark, cm);
+          fDeco(x, 0.1, -3.8, x + 0.06, 1.5, -3.74, dark, cm);
+        }
+        for (let j = 0; j < 7; j++) {
+          const z = -3.8 + j * 0.2333;
+          fDeco(2.2, 0.1, z, 2.26, 1.5, z + 0.06, dark, cm);
+          fDeco(3.84, 0.1, z, 3.9, 1.5, z + 0.06, dark, cm);
+        }
+        add(2.4, Y + 0.1, -3.6, 3.7, Y + 0.2, -2.6, rgb(210, 180, 110), "flat", "Straw. Still warm.");
+        // shelf of sugared jewels
+        fDeco(-4, 0, -3.8, -3.4, 1.9, -1, dark, "A shelf crowded with jars.");
+        for (let j = 0; j < 5; j++) for (let l = 0; l < 3; l++)
+          add(-3.4, Y + 0.3 + l * 0.55, -3.7 + j * 0.5, -3.1, Y + 0.6 + l * 0.55, -3.4 + j * 0.5, jw[(j + l) % 5], "candy", "A jar of sugared jewels.");
+        // chandelier and fairy lights
+        add(0.47, Y + 3.7, -0.53, 0.53, Y + 5, -0.47, dark, "deco", null);
+        for (const o of [[0, 0], [0.5, 0], [-0.5, 0], [0, 0.5], [0, -0.5]])
+          add(0.3 + o[0], Y + 3.4, -0.7 + o[1], 0.7 + o[0], Y + 3.7, -0.3 + o[1], rgb(255, 205, 130), "lamp", "A chandelier of beeswax candles.");
+        const fc = [rgb(255, 196, 120), rgb(255, 150, 190), rgb(190, 160, 255)];
+        for (let i = 0; i < 8; i++) {
+          const a = -3.8 + i, c = fc[i % 3];
+          add(a, Y + 4.5, -3.95, a + 0.14, Y + 4.64, -3.81, c, "lamp", "Fairy lights strung beneath the roof.");
+          add(a, Y + 4.5, 3.81, a + 0.14, Y + 4.64, 3.95, fc[(i + 1) % 3], "lamp", null);
+          add(-3.95, Y + 4.5, a, -3.81, Y + 4.64, a + 0.14, fc[(i + 2) % 3], "lamp", null);
+          add(3.81, Y + 4.5, a, 3.95, Y + 4.64, a + 0.14, c, "lamp", null);
+        }
+        // candy garden
+        const fl = [rgb(224, 120, 164), rgb(150, 114, 214), rgb(240, 172, 134), rgb(120, 200, 182), rgb(232, 192, 104)];
+        add(0.9, Y + 0.04, 0.4, 4, Y + 0.08, 4, rgb(58, 38, 54), "flat", "Cocoa-dark soil. Sugar seeds sleep in it.");
+        fDeco(0.9, 0, 0.4, 4, 0.3, 0.55, rgb(214, 186, 150), "A border of wafer biscuit.");
+        fDeco(0.9, 0, 0.55, 1.05, 0.3, 4, rgb(214, 186, 150), "A border of wafer biscuit.");
+        for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+          const x = 1.4 + i * 0.8, z = 0.9 + j * 0.8;
+          if (Math.hypot(x - 3.55, z - 3.55) < 0.9) continue;
+          const ht = 0.6 + ((i * 7 + j * 3) % 4) * 0.18, y0 = Y + 0.06, c = fl[(i + j * 2) % 5];
+          add(x, y0, z, x + 0.07, y0 + ht, z + 0.07, rgb(92, 150, 120), "candy", "A lollipop flower on a sugar stem.");
+          add(x - 0.15, y0 + ht, z - 0.15, x + 0.22, y0 + ht + 0.36, z + 0.22, c, "candy", "A lollipop flower, swirled and glossy.");
+          add(x - 0.04, y0 + ht + 0.36, z - 0.04, x + 0.11, y0 + ht + 0.46, z + 0.11, rgb(255, 238, 200), "candy", null);
+          if (i < 3 && j < 3 && (i + j) % 2 === 1)
+            add(x + 0.3, y0, z + 0.3, x + 0.6, y0 + 0.28, z + 0.6, jw[(i + j) % 5], "candy", "A gumdrop shrub.");
+        }
+        const ms = [[1.8, 1.3], [2.6, 2.1], [3.4, 2.9], [1.8, 2.9], [2.6, 3.7]];
+        const mc = [rgb(140, 170, 255), rgb(150, 255, 220), rgb(255, 150, 200)];
+        for (let i = 0; i < ms.length; i++) {
+          const m = ms[i];
+          add(m[0] + 0.04, Y + 0.06, m[1] + 0.04, m[0] + 0.12, Y + 0.3, m[1] + 0.12, cream, "deco", null);
+          add(m[0] - 0.12, Y + 0.3, m[1] - 0.12, m[0] + 0.28, Y + 0.5, m[1] + 0.28, mc[i % 3], "lamp", "A mushroom that glows like moonlight.");
+        }
+        for (let k = 0; k < 4; k++)
+          add(3.4, Y + 0.06 + k * 0.4, 3.4, 3.7, Y + 0.46 + k * 0.4, 3.7, k % 2 === 0 ? rgb(240, 232, 230) : rgb(176, 56, 80), "candy", null);
+        add(2.85, Y + 1.7, 2.85, 4, Y + 2.3, 4, rgb(238, 186, 214), "candy", "Cotton candy, impossibly soft.");
+        add(3.0, Y + 2.3, 3.0, 3.9, Y + 2.8, 3.9, rgb(200, 176, 240), "candy", "Cotton candy, impossibly soft.");
+        add(3.2, Y + 2.8, 3.2, 3.7, Y + 3.2, 3.7, rgb(252, 224, 240), "candy", null);
+        const r = makeRandom(3);
+        for (let i = 0; i < 36; i++) {
+          const x = 1.0 + r() * 2.9, z = 0.6 + r() * 3.3, hh = 0.15 + r() * 0.25;
+          add(x, Y + 0.08, z, x + 0.04, Y + 0.08 + hh, z + 0.04, i % 2 === 0 ? rgb(250, 214, 230) : rgb(190, 236, 220), "flat", null);
+        }
+        // icing drips along the roof edge
+        for (let i = -6; i < 6; i++) {
+          const len = 0.5 + ((i * 5) & 3) * 0.22, c = rgb(240, 226, 216);
+          add(i + 0.3, Y + 5 - len, -6, i + 0.7, Y + 5, -5.85, c, "frost", null);
+          add(i + 0.3, Y + 5 - len, 5.85, i + 0.7, Y + 5, 6, c, "frost", null);
+          add(-6, Y + 5 - len, i + 0.3, -5.85, Y + 5, i + 0.7, c, "frost", null);
+          add(5.85, Y + 5 - len, i + 0.3, 6, Y + 5, i + 0.7, c, "frost", null);
+        }
+        // chocolate fountain outside
+        fDeco(5, 0, -12, 7.4, 0.5, -9.6, cocoa, "A fountain of warm chocolate.");
+        add(5.1, Y + 0.5, -11.9, 7.3, Y + 0.55, -9.7, rgb(60, 34, 30), "flat", null);
+        fDeco(5.5, 0.5, -11.5, 6.9, 1.1, -10.1, rgb(100, 60, 50), "Chocolate cascades from tier to tier.");
+        fDeco(5.95, 1.1, -11.05, 6.45, 1.5, -10.55, rgb(120, 72, 56), "Chocolate cascades from tier to tier.");
+        add(6.1, Y + 1.5, -10.9, 6.3, Y + 1.8, -10.7, rgb(255, 170, 90), "lamp", "It pours endlessly, steaming into the cold air.");
+      }
+
+      function lanterns(t) {
+        for (const l of lan) {
+          const prog = (t * 0.02 + l[2] / 30.0) % 1.0, y = Y + 1 + prog * 30;
+          const x = Math.cos(l[0]) * l[1] + Math.sin(t * 0.3 + l[2]) * 1.2;
+          const z = Math.sin(l[0]) * l[1] + Math.cos(t * 0.25 + l[2]) * 1.2;
+          const p = tr(x, y, z);
+          if (p[2] < 1) continue;
+          const fade = Math.min(1, Math.min(prog * 6, (1 - prog) * 6));
+          const sx = (w / 2 + p[0] / p[2] * F) | 0;
+          const sy = (h / 2 - p[1] / p[2] * F) | 0;
+          const r = Math.max(2, (F * 0.3 / p[2]) | 0);
+          const gr = r * 4;
+          const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, gr);
+          grad.addColorStop(0, `rgba(255,180,100,${(110 * fade) / 255})`);
+          grad.addColorStop(1, "rgba(255,180,100,0)");
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(sx, sy, gr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = `rgba(255,214,150,${(230 * fade) / 255})`;
+          ctx.fillRect(sx - (r >> 1), sy - r, r, (r * 1.4) | 0);
+        }
+      }
+
+      function terrain() {
+        const cx = Math.floor(px), cz = Math.floor(pz), N = 2 * R + 3;
+        const hg = Array.from({ length: N }, () => new Int32Array(N));
+        for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) hg[i][j] = hAt(cx - R - 1 + i, cz - R - 1 + j);
+        const fx = Math.sin(yaw), fz = Math.cos(yaw);
+        for (let i = 1; i < N - 1; i++) for (let j = 1; j < N - 1; j++) {
+          const x = cx - R - 1 + i, z = cz - R - 1 + j;
+          const dx = x + 0.5 - px, dz = z + 0.5 - pz;
+          if (dx * dx + dz * dz > R * R || dx * fx + dz * fz < -2) continue;
+          const hh = hg[i][j], v = ((x * 7 + z * 13) & 7) * 2;
+          const t = Math.min(1, Math.max(0, (hh - Y) / 14.0));
+          const c = rgb((62 + v + t * 100) | 0, (96 + v + t * 30) | 0, (100 + v + t * 80) | 0);
+          let hn;
+          if (ey > hh) face([x, hh, z, x + 1, hh, z, x + 1, hh, z + 1, x, hh, z + 1], c, 1);
+          hn = hg[i - 1][j]; if (hn < hh && px < x) face([x, hn, z, x, hh, z, x, hh, z + 1, x, hn, z + 1], c, 0.62);
+          hn = hg[i + 1][j]; if (hn < hh && px > x + 1) face([x + 1, hn, z, x + 1, hh, z, x + 1, hh, z + 1, x + 1, hn, z + 1], c, 0.62);
+          hn = hg[i][j - 1]; if (hn < hh && pz < z) face([x, hn, z, x, hh, z, x + 1, hh, z, x + 1, hn, z], c, 0.5);
+          hn = hg[i][j + 1]; if (hn < hh && pz > z + 1) face([x, hn, z + 1, x, hh, z + 1, x + 1, hh, z + 1, x + 1, hn, z + 1], c, 0.5);
+        }
+      }
+
+      function trees() {
+        const s = 8;
+        const pal = [
+          [[150, 120, 190], [170, 134, 206], [196, 164, 224]],
+          [[176, 100, 150], [198, 124, 172], [222, 160, 198]],
+          [[96, 130, 170], [120, 156, 196], [160, 190, 220]]
+        ];
+        const a0 = Math.floor((px - R) / s), a1 = Math.floor((px + R) / s);
+        const b0 = Math.floor((pz - R) / s), b1 = Math.floor((pz + R) / s);
+        for (let a = a0; a <= a1; a++) {
+          for (let b = b0; b <= b1; b++) {
+            let k = (Math.imul(a, 73856093) ^ Math.imul(b, 19349663)) | 0;
+            k ^= k >>> 13;
+            k = Math.imul(k, 0x5bd1e995);
+            k ^= k >>> 15;
+            if ((k & 3) !== 0) continue;
+            const tx = a * s + ((k >>> 4) & 7) * 0.9;
+            const tz = b * s + ((k >>> 8) & 7) * 0.9;
+            if (Math.hypot(tx, tz) < 18 || Math.hypot(tx - px, tz - pz) > R) continue;
+            const g = hAt(Math.floor(tx), Math.floor(tz));
+            const ht = 4 + ((k >>> 14) & 3);
+            const p = pal[((k >>> 12) & 3) % 3];
+            box(tx, g - 2, tz, tx + 0.7, g + ht, tz + 0.7, rgb(52, 36, 52));
+            box(tx - 1.3, g + ht - 1, tz - 1.3, tx + 2, g + ht + 0.8, tz + 2, rgb(p[0][0], p[0][1], p[0][2]));
+            box(tx - 0.9, g + ht + 0.8, tz - 0.9, tx + 1.6, g + ht + 1.8, tz + 1.6, rgb(p[1][0], p[1][1], p[1][2]));
+            box(tx - 0.4, g + ht + 1.8, tz - 0.4, tx + 1.1, g + ht + 2.6, tz + 1.1, rgb(p[2][0], p[2][1], p[2][2]));
+          }
+        }
+      }
+
+      // ---------- physics ----------
+      function blocked(x, z) {
+        if (witchAlive && Math.hypot(x - wx, z - wz) < 0.75) return true;
+        if (hAt(Math.floor(x), Math.floor(z)) > py + 1.01) return true;
+        for (const b of boxes) {
+          if (b.solid() && x + 0.3 > b.x0 && x - 0.3 < b.x1 && z + 0.3 > b.z0 && z - 0.3 < b.z1 && py + 1.7 > b.y0 && py + 0.5 < b.y1)
+            return true;
+        }
+        return false;
+      }
+
+      function ground() {
+        let g = hAt(Math.floor(px), Math.floor(pz));
+        for (const b of boxes) {
+          if (b.solid() && px + 0.3 > b.x0 && px - 0.3 < b.x1 && pz + 0.3 > b.z0 && pz - 0.3 < b.z1 && b.y1 <= py + 0.6)
+            g = Math.max(g, b.y1);
+        }
+        return g;
+      }
+
+      function update(dt) {
+        witch(dt);
+        if (keys[VK_LEFT]) yaw -= 1.8 * dt;
+        if (keys[VK_RIGHT]) yaw += 1.8 * dt;
+        if (keys[VK_UP]) pitch = Math.min(1.5, pitch + 1.4 * dt);
+        if (keys[VK_DOWN]) pitch = Math.max(-1.5, pitch - 1.4 * dt);
+        const fx = Math.sin(yaw), fz = Math.cos(yaw), rx = Math.cos(yaw), rz = -Math.sin(yaw);
+        let mx = 0, mz = 0;
+        if (keys[VK_W]) { mx += fx; mz += fz; }
+        if (keys[VK_S]) { mx -= fx; mz -= fz; }
+        if (keys[VK_D]) { mx += rx; mz += rz; }
+        if (keys[VK_A]) { mx -= rx; mz -= rz; }
+        const len = Math.hypot(mx, mz);
+        if (len > 0) {
+          const sp = (keys[VK_SHIFT] ? 10 : 5.5) * dt;
+          mx = mx / len * sp; mz = mz / len * sp;
+          if (!blocked(px + mx, pz)) px += mx;
+          if (!blocked(px, pz + mz)) pz += mz;
+        }
+        if (keys[VK_SPACE] && onGround) vy = 8.5;
+        vy -= 24 * dt;
+        py += vy * dt;
+        const g = ground();
+        if (py <= g) { py = g; vy = 0; onGround = true; }
+        else onGround = false;
+      }
+
+      // ---------- interaction ----------
+      function dir() {
+        return [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+      }
+
+      function cast() {
+        const d = dir(), ex = px, ez = pz, y0 = py + 1.6;
+        for (let t = 0; t < 7; t += 0.04) {
+          const x = ex + d[0] * t, y = y0 + d[1] * t, z = ez + d[2] * t;
+          if (witchAlive && witchBox.contains(x, y, z)) { hitBox = witchBox; hitT = t; return true; }
+          for (const b of boxes) {
+            if (b.alive && !b.open && b.contains(x, y, z)) { hitBox = b; hitT = t; return true; }
+          }
+          if (y < hAt(Math.floor(x), Math.floor(z))) { hitBox = null; hitT = t; return true; }
+        }
+        return false;
+      }
+
+      function say(s) {
+        msg = s;
+        msgT = performance.now();
+        witchSay = false;
+      }
+
+      function interact() {
+        if (!cast() || hitBox == null) return;
+        const b = hitBox;
+        switch (b.type) {
+          case "door": b.open = true; say(b.msg); break;
+          case "lamp": b.lit = !b.lit; say(b.lit ? "The flame catches again." : "The light gutters out."); break;
+          case "choc":
+          case "frost":
+          case "candy":
+            b.alive = false; nibbled++;
+            if (witchAlive && Math.hypot(wx - px, wz - pz) < 16) {
+              say("The Witch: Nibble, nibble, little mouse, who is nibbling at my house?");
+              witchSay = true;
+            } else {
+              say(`You break off a piece. Bittersweet. (${nibbled} taken)`);
+            }
+            break;
+          case "witch":
+            say("The Witch: " + WL[sayIdx++ % WL.length]);
+            witchSay = true;
+            break;
+          case "oven":
+            if (witchAlive && Math.hypot(wx + 3, wz - 3) < 3.4) {
+              witchAlive = false;
+              say("You shove her into her own oven. The fire roars, and the whole house sighs, free at last.");
+              add(-3.6, Y, 0.4, -2.4, Y + 0.6, 1.4, rgb(78, 46, 40), "deco", "The witch's hoard: pearls and jewels. Take them home to Father.");
+              add(-3.5, Y + 0.6, 0.5, -2.5, Y + 0.75, 1.3, rgb(255, 214, 120), "lamp", "Pearls and jewels, glowing like captured starlight.");
+            } else {
+              say(b.msg);
+            }
+            break;
+          case "crumb":
+            b.alive = false; crumbs++;
+            say(`A breadcrumb. Someone was leaving a trail home. (${crumbs}/${TOTAL_CRUMBS})`);
+            break;
+          default:
+            if (b.msg != null) say(b.msg);
+        }
+      }
+
+      function place() {
+        if (!cast()) return;
+        const d = dir(), e = [px, py + 1.6, pz], t = hitT - 0.08;
+        const x = Math.floor(e[0] + d[0] * t);
+        const y = Math.floor(e[1] + d[1] * t);
+        const z = Math.floor(e[2] + d[2] * t);
+        if (Math.abs(x + 0.5 - px) < 0.8 && Math.abs(z + 0.5 - pz) < 0.8 && y + 1 > py && y < py + 1.7) return;
+        add(x, y, z, x + 1, y + 1, z + 1, rgb(88, 52, 40), "choc", null);
+      }
+
+      // ---------- drawing ----------
+      function sky(t) {
+        const hy = h / 2.0 + Math.tan(pitch) * F;
+        ctx.fillStyle = FOG_CSS;
+        ctx.fillRect(0, 0, w, h);
+        const grad = ctx.createLinearGradient(0, hy - h * 0.95, 0, hy);
+        grad.addColorStop(0, "rgb(14,10,44)");
+        grad.addColorStop(1, FOG_CSS);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, (Math.max(0, Math.min(h, hy)) | 0) + 1);
+
+        for (let i = 0; i < stars.length; i++) {
+          const p = trd(stars[i][0], stars[i][1], stars[i][2]);
+          if (p[2] < 0.1) continue;
+          const sx = (w / 2 + p[0] / p[2] * F) | 0;
+          const sy = (h / 2 - p[1] / p[2] * F) | 0;
+          if (sy > hy) continue;
+          const alpha = (140 + 110 * Math.sin(t * 2 + i)) / 255;
+          ctx.fillStyle = `rgba(255,240,255,${alpha})`;
+          const sz = i % 5 === 0 ? 2 : 1;
+          ctx.fillRect(sx, sy, sz, sz);
+        }
+
+        const m = trd(35, 42, 84);
+        if (m[2] > 0.1) {
+          const sx = w / 2 + m[0] / m[2] * F, sy = h / 2 - m[1] / m[2] * F;
+          const r = F * 0.05, gr = r * 5;
+          const mg = ctx.createRadialGradient(sx, sy, 0, sx, sy, gr);
+          mg.addColorStop(0, "rgba(255,225,220,0.51)");
+          mg.addColorStop(1, "rgba(255,225,220,0)");
+          ctx.fillStyle = mg;
+          ctx.beginPath();
+          ctx.arc(sx, sy, gr, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "rgb(248,236,228)";
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        for (let L = 1; L >= 0; L--) {
+          ctx.beginPath();
+          ctx.moveTo(0, h);
+          for (let sx = 0; sx <= w; sx += 6) {
+            const a = yaw + Math.atan((sx - w / 2.0) / F);
+            const hh = (Math.sin(3 * a + L * 2) + 0.5 * Math.sin(7 * a + L) + 1.7) * h * (L === 0 ? 0.035 : 0.028);
+            ctx.lineTo(sx, (hy - hh) | 0);
+          }
+          ctx.lineTo(w, h);
+          ctx.closePath();
+          ctx.fillStyle = L === 0 ? "rgb(126,82,132)" : "rgb(158,104,148)";
+          ctx.fill();
+        }
+      }
+
+      function wrap(v, c) {
+        return c + (((v - c + 20) % 40) + 40) % 40 - 20;
+      }
+
+      function flies(t) {
+        for (let i = 0; i < fly.length; i++) {
+          const f = fly[i];
+          const x = wrap(f[0] + Math.sin(t * 0.4 + f[3]) * 2, px);
+          const z = wrap(f[1] + Math.cos(t * 0.35 + f[3]) * 2, pz);
+          const y = Math.max(hAt(Math.floor(x), Math.floor(z)), py - 1) + 0.6 + f[2] * 0.5 + Math.sin(t + f[3]);
+          const p = tr(x, y, z);
+          if (p[2] < 0.3) continue;
+          const sx = (w / 2 + p[0] / p[2] * F) | 0;
+          const sy = (h / 2 - p[1] / p[2] * F) | 0;
+          const r = Math.max(1, (F * 0.018 / p[2]) | 0);
+          const a = (110 + 100 * Math.sin(t * 2 + f[3] * 3)) | 0;
+          ctx.fillStyle = `rgba(255,220,140,${Math.max(10, (a / 3) | 0) / 255})`;
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * 3, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = `rgba(255,236,170,${Math.max(10, Math.min(255, a)) / 255})`;
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      function shadowText(s, x, y, color = "rgb(255,240,232)") {
+        ctx.fillStyle = "rgba(0,0,0,0.59)";
+        ctx.fillText(s, x + 1, y + 1);
+        ctx.fillStyle = color;
+        ctx.fillText(s, x, y);
+      }
+
+      function hud() {
+        ctx.strokeStyle = "rgba(255,255,255,0.75)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(w / 2, h / 2, 4, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.font = "italic 16px Georgia, 'Times New Roman', serif";
+        const dn = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+        const di = Math.round((((yaw / (2 * Math.PI)) % 1) + 1) % 1 * 8) % 8;
+        shadowText(`Heading ${dn[di]}   x ${px | 0}  z ${pz | 0}   Nibbled ${nibbled}   Breadcrumbs ${crumbs}/${TOTAL_CRUMBS}`, 18, 28);
+
+        const age = (performance.now() - msgT) / 1000;
+        if (age < 5) {
+          ctx.font = "italic 22px Georgia, 'Times New Roman', serif";
+          const tw = ctx.measureText(msg).width;
+          if (witchSay) {
+            shadowText(msg, (w - tw) / 2, h - 60, "rgb(244,176,232)");
+          } else {
+            shadowText(msg, (w - tw) / 2, h - 60);
+          }
+        }
+
+        if (!captured) {
+          ctx.fillStyle = "rgba(10,6,24,0.686)";
+          ctx.fillRect(0, 0, w, h);
+
+          const titleSize = Math.min(56, Math.max(26, Math.floor(w / 16)));
+          ctx.font = `bold ${titleSize}px Georgia, 'Times New Roman', serif`;
+          const title = "THE CHOCOLATE COTTAGE";
+          shadowText(title, (w - ctx.measureText(title).width) / 2, h / 2 - 60);
+
+          const subSize = Math.min(20, Math.max(13, Math.floor(w / 52)));
+          ctx.font = `italic ${subSize}px Georgia, 'Times New Roman', serif`;
+          const lines = [
+            "Click anywhere to step into the dream",
+            "W A S D walk   |   SPACE jump   |   SHIFT sprint   |   ESC free the mouse",
+            "Left click: open, nibble, light   |   Right click: place chocolate"
+          ];
+          for (let i = 0; i < lines.length; i++) {
+            shadowText(lines[i], (w - ctx.measureText(lines[i]).width) / 2, h / 2 + i * (subSize + 12));
+          }
+        }
+      }
+
+      function render() {
+        F = h / 1.5;
+        ey = py + 1.6;
+        const t = (performance.now() - t0) / 1000;
+        sky(t);
+        faces = [];
+        terrain();
+        trees();
+        for (const b of boxes) {
+          if (!b.alive || b.open || Math.hypot(b.x0 - px, b.z0 - pz) > R + 4) continue;
+          const c = b.type === "lamp" && !b.lit ? rgb(70, 50, 44) : b.c;
+          box(b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, c);
+        }
+        drawWitch();
+        faces.sort((a, b) => b.d - a.d);
+        for (const f of faces) {
+          ctx.fillStyle = f.col;
+          ctx.beginPath();
+          ctx.moveTo(f.xs[0], f.ys[0]);
+          for (let i = 1; i < f.n; i++) ctx.lineTo(f.xs[i], f.ys[i]);
+          ctx.closePath();
+          ctx.fill();
+        }
+        for (const b of boxes) {
+          if (b.alive && b.lit && b.type === "lamp") {
+            const p = tr((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, (b.z0 + b.z1) / 2);
+            if (p[2] < 0.3 || p[2] > ((b.x1 - b.x0) < 0.3 ? 14 : 40)) continue;
+            const r = (F * Math.max(1.2, (b.x1 - b.x0) * 4.5) / p[2]) + 4;
+            const sx = w / 2 + p[0] / p[2] * F, sy = h / 2 - p[1] / p[2] * F;
+            const cr = (b.c >> 16) & 255, cg = (b.c >> 8) & 255, cb = b.c & 255;
+            const lg = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
+            lg.addColorStop(0, `rgba(${cr},${cg},${cb},${110 / 255})`);
+            lg.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
+            ctx.fillStyle = lg;
+            ctx.beginPath();
+            ctx.arc(sx, sy, r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        flies(t);
+        lanterns(t);
+        hud();
+      }
+
+      // ---------- init & events ----------
+      function resize() {
+        w = window.innerWidth || 1280;
+        h = window.innerHeight || 720;
+        canvas.width = w;
+        canvas.height = h;
+      }
+
+      const rnd = makeRandom(7);
+      for (const s of stars) {
+        const a = rnd() * 6.283, e = rnd() * 1.4 + 0.05;
+        s[0] = Math.cos(a) * Math.cos(e); s[1] = Math.sin(e); s[2] = Math.sin(a) * Math.cos(e);
+      }
+      for (const f of fly) {
+        f[0] = rnd() * 40; f[1] = rnd() * 40; f[2] = rnd() * 6; f[3] = rnd() * 6.28;
+      }
+      for (const l of lan) {
+        l[0] = rnd() * 6.28; l[1] = 8 + rnd() * 16; l[2] = rnd() * 30;
+      }
+
+      build();
+      decorate();
+      py = hAt(Math.floor(px), Math.floor(pz));
+      resize();
+
+      window.addEventListener("resize", resize);
+
+      window.addEventListener("keydown", (e) => {
+        const code = e.keyCode & 511;
+        if (code === VK_SPACE || code === VK_LEFT || code === VK_RIGHT || code === VK_UP || code === VK_DOWN) {
+          e.preventDefault();
+        }
+        keys[code] = true;
+        if (code === VK_ESCAPE) {
+          captured = false;
+          dragLookMode = false;
+          canvas.style.cursor = "default";
+        }
+      });
+
+      window.addEventListener("keyup", (e) => {
+        keys[e.keyCode & 511] = false;
+      });
+
+      window.addEventListener("blur", () => {
+        keys.fill(false);
+        dragging = false;
+      });
+
+      document.addEventListener("pointerlockchange", () => {
+        if (document.pointerLockElement === canvas) {
+          captured = true;
+          dragLookMode = false;
+          canvas.style.cursor = "none";
+        } else if (!dragLookMode) {
+          captured = false;
+          canvas.style.cursor = "default";
+        }
+      });
+
+      document.addEventListener("pointerlockerror", () => {
+        // Fallback when pointer lock is blocked (e.g., restricted iframe)
+        captured = true;
+        dragLookMode = true;
+        canvas.style.cursor = "crosshair";
+      });
+
+      canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+      canvas.addEventListener("mousedown", (e) => {
+        if (!captured) {
+          if (canvas.requestPointerLock) {
+            try {
+              const res = canvas.requestPointerLock();
+              if (res && typeof res.catch === "function") {
+                res.catch(() => {
+                  captured = true;
+                  dragLookMode = true;
+                  canvas.style.cursor = "crosshair";
+                });
+              }
+            } catch (_) {
+              captured = true;
+              dragLookMode = true;
+              canvas.style.cursor = "crosshair";
+            }
+          } else {
+            captured = true;
+            dragLookMode = true;
+            canvas.style.cursor = "crosshair";
+          }
+          return;
+        }
+
+        if (dragLookMode) {
+          dragging = true;
+          dragMoved = false;
+          lastMouseX = e.clientX;
+          lastMouseY = e.clientY;
+          return;
+        }
+
+        if (e.button === 0) interact();
+        else if (e.button === 2) place();
+      });
+
+      window.addEventListener("mouseup", (e) => {
+        if (dragLookMode && dragging) {
+          dragging = false;
+          if (!dragMoved) {
+            if (e.button === 0) interact();
+            else if (e.button === 2) place();
+          }
+        }
+      });
+
+      window.addEventListener("mousemove", (e) => {
+        if (!captured) return;
+        let dx = 0, dy = 0;
+        if (document.pointerLockElement === canvas) {
+          dx = e.movementX || 0;
+          dy = e.movementY || 0;
+        } else if (dragLookMode && dragging) {
+          dx = e.clientX - lastMouseX;
+          dy = e.clientY - lastMouseY;
+          lastMouseX = e.clientX;
+          lastMouseY = e.clientY;
+          if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragMoved = true;
+        } else {
+          return;
+        }
+        if (dx === 0 && dy === 0) return;
+        yaw += dx * 0.0025;
+        pitch = Math.max(-1.5, Math.min(1.5, pitch - dy * 0.0025));
+      });
+
+      function loop(now) {
+        const dt = Math.min(0.05, (now - last) / 1000);
+        last = now;
+        update(dt);
+        render();
+        requestAnimationFrame(loop);
+      }
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>
